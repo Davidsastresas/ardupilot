@@ -22521,6 +22521,32 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             source_component=9,
         )
 
+        # the extra GCS must heartbeat continuously: a primary which is
+        # silent for 5s of sim time keeps control, but takeover becomes
+        # allowed.  Individual sends between steps are not enough on a
+        # slow machine, so send from a message hook -- like the
+        # framework's own do_heartbeats() -- which runs whenever
+        # messages are being processed
+        heartbeating = [mav2, mav3]
+        last_heartbeat = [0.0]
+
+        def heartbeat_hook(mav, msg):
+            now = time.time()
+            if now - last_heartbeat[0] < 0.25:
+                return
+            last_heartbeat[0] = now
+            for conn in heartbeating:
+                conn.mav.heartbeat_send(
+                    mavutil.mavlink.MAV_TYPE_GCS,
+                    mavutil.mavlink.MAV_AUTOPILOT_INVALID,
+                    0, 0, 0)
+        self.install_message_hook_context(heartbeat_hook)
+
+        def send_rc6_override(conn, pwm):
+            channels = [65535] * 18
+            channels[5] = pwm
+            conn.mav.rc_channels_override_send(self.mav.target_system, 1, *channels)
+
         # without GCS_SYSID_ENFORCE, operator control is not pre-populated from
         # params, so initial gcs_main should be 0
         m = self.poll_message("CONTROL_STATUS")
@@ -22559,6 +22585,19 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             p1=1, p2=0, p4=7, x=0,
             mav=mav2,
         )
+
+        # param1 is 0 (release) or 1 (request); any other value is
+        # rejected and must not be read as a release
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
+            p1=2, p4=7,
+            mav=mav2,
+            want_result=mavutil.mavlink.MAV_RESULT_DENIED,
+        )
+        m = self.poll_message("CONTROL_STATUS")
+        if m.gcs_main != 7:
+            raise NotAchievedException(
+                "Expected gcs_main=7 after rejected action, got %u" % m.gcs_main)
 
         # mav3 tries to release when not owner -> DENIED
         self.run_cmd_int(
@@ -22650,6 +22689,72 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         if m.gcs_main != 0:
             raise NotAchievedException("Expected gcs_main=0 after release, got %u" % m.gcs_main)
 
+        # -- 32-bit system IDs --
+        # CONTROL_STATUS reports gcs_main as an 8-bit system ID, so a GCS
+        # with a wider ID cannot take part in operator control.  263 is
+        # 7 when truncated to 8 bits and must never be taken for GCS 7
+        heartbeating.remove(mav3)
+        mav3.close()
+        mav_wide = self.context_create_mavlink_connection(
+            "tcp:localhost:%u" % self.adjust_ardupilot_port(5763),
+            source_system=263,
+            source_component=9,
+        )
+        # no owner: the request is denied, not granted as gcs_main=7
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
+            p1=1, p2=0, p4=263,
+            mav=mav_wide,
+            want_result=mavutil.mavlink.MAV_RESULT_DENIED,
+        )
+        m = self.poll_message("CONTROL_STATUS")
+        if m.gcs_main != 0:
+            raise NotAchievedException(
+                "Expected gcs_main=0 after wide-ID request, got %u" % m.gcs_main)
+        # GCS 7 is the primary: its RC override is honored, the one
+        # from GCS 263 is not
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
+            p1=1, p2=0, p4=7,
+            mav=mav2,
+        )
+        send_rc6_override(mav2, 1700)
+        self.wait_rc_channel_value(6, 1700, timeout=3)
+        send_rc6_override(mav_wide, 1800)
+        self.delay_sim_time(1, reason="rejected RC override to have no effect")
+        self.assert_rc_channel_value(6, 1700)
+        # nor can GCS 263 release or re-request on behalf of GCS 7
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
+            p1=0, p4=263,
+            mav=mav_wide,
+            want_result=mavutil.mavlink.MAV_RESULT_DENIED,
+        )
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
+            p1=1, p2=1, p4=263,
+            mav=mav_wide,
+            want_result=mavutil.mavlink.MAV_RESULT_DENIED,
+        )
+        m = self.poll_message("CONTROL_STATUS")
+        if m.gcs_main != 7:
+            raise NotAchievedException(
+                "Expected gcs_main=7 after wide-ID release, got %u" % m.gcs_main)
+        if m.flags & mavutil.mavlink.GCS_CONTROL_STATUS_FLAGS_TAKEOVER_ALLOWED:
+            raise NotAchievedException("wide-ID request changed allow-takeover")
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
+            p1=0, p4=7,
+            mav=mav2,
+        )
+        mav_wide.close()
+        mav3 = self.context_create_mavlink_connection(
+            "tcp:localhost:%u" % self.adjust_ardupilot_port(5763),
+            source_system=9,
+            source_component=9,
+        )
+        heartbeating.append(mav3)
+
         # -- multi-owner mode: MAV_GCS_SYSID_HI > MAV_GCS_SYSID --
         # membership comes from the parameters; the request no longer
         # carries a range (param5 was removed from the spec)
@@ -22662,6 +22767,19 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             p1=1, p2=0, p4=self.mav.source_system,
             want_result=mavutil.mavlink.MAV_RESULT_DENIED,
         )
+
+        # the configured range is compared at full width as well: 265 is
+        # 9 when truncated to 8 bits, but our own GCS is inside [7, 265]
+        self.set_parameter("MAV_GCS_SYSID_HI", 265)
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
+            p1=1, p2=0, p4=self.mav.source_system,
+        )
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
+            p1=0, p4=self.mav.source_system,
+        )
+        self.set_parameter("MAV_GCS_SYSID_HI", 9)
 
         # in-range mav2 (sysid=7) becomes gcs_main
         self.run_cmd_int(
@@ -22769,9 +22887,9 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 "Expected sysid 9 in gcs_secondary after release, got %s" %
                 str(m.gcs_secondary))
 
-        # heartbeat disconnect: when the primary stops heartbeating,
-        # control releases -- even though mav3 (a secondary in the
-        # param range) keeps heartbeating
+        # heartbeat disconnect: when the primary stops heartbeating it
+        # keeps control, but takeover becomes allowed -- even though
+        # mav3 (a secondary in the param range) keeps heartbeating
         self.run_cmd_int(
             mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
             p1=1, p2=0, p4=7, x=0,
@@ -22780,28 +22898,73 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         m = self.assert_receive_message("CONTROL_STATUS", timeout=3)
         if m.gcs_main != 7:
             raise NotAchievedException("Expected gcs_main=7 before disconnect test")
+        if m.flags & mavutil.mavlink.GCS_CONTROL_STATUS_FLAGS_TAKEOVER_ALLOWED:
+            raise NotAchievedException("Expected takeover not allowed before disconnect test")
+        heartbeating.remove(mav2)
         mav2.close()
-        # keep the secondary heartbeating through the wait: the timeout
+        # the secondary keeps heartbeating through the wait: the timeout
         # must track the primary specifically -- under the old
         # any-in-range-GCS liveness these heartbeats would mask the
-        # primary's disconnect and control would never release
-        tstart = self.get_sim_time()
-        while self.get_sim_time_cached() - tstart < 7:  # > GCS_OPERATOR_HEARTBEAT_TIMEOUT_MS (5 s)
-            mav3.mav.heartbeat_send(
-                mavutil.mavlink.MAV_TYPE_GCS,
-                mavutil.mavlink.MAV_AUTOPILOT_INVALID,
-                0, 0, 0,
-            )
-            self.delay_sim_time(0.5, reason="operator heartbeat timeout")
+        # primary's disconnect
+        self.delay_sim_time(7, reason="operator heartbeat timeout")  # > GCS_OPERATOR_HEARTBEAT_TIMEOUT_MS (5 s)
         m = self.poll_message("CONTROL_STATUS")
-        if m.gcs_main != 0:
+        if m.gcs_main != 7:
             raise NotAchievedException(
-                "Expected gcs_main=0 after operator disconnect timeout, got %u" % m.gcs_main)
+                "Expected silent primary to keep control, got gcs_main=%u" % m.gcs_main)
+        if not (m.flags & mavutil.mavlink.GCS_CONTROL_STATUS_FLAGS_TAKEOVER_ALLOWED):
+            raise NotAchievedException("Expected TAKEOVER_ALLOWED after operator disconnect timeout")
         # the secondary was unaffected by the primary's timeout
         if 9 not in m.gcs_secondary:
             raise NotAchievedException(
                 "Expected sysid 9 still in gcs_secondary after primary timeout, got %s" %
                 str(m.gcs_secondary))
+
+        # the primary returns: it never lost control, and its own
+        # allow-takeover setting (not allowed) applies again
+        mav2 = self.context_create_mavlink_connection(
+            "tcp:localhost:%u" % self.adjust_ardupilot_port(5762),
+            source_system=7,
+            source_component=7,
+        )
+        heartbeating.append(mav2)
+        self.delay_sim_time(2, reason="primary heartbeats to arrive")
+        m = self.poll_message("CONTROL_STATUS")
+        if m.gcs_main != 7:
+            raise NotAchievedException(
+                "Expected gcs_main=7 after primary returned, got %u" % m.gcs_main)
+        if m.flags & mavutil.mavlink.GCS_CONTROL_STATUS_FLAGS_TAKEOVER_ALLOWED:
+            raise NotAchievedException("Expected TAKEOVER_ALLOWED cleared after primary returned")
+        # so a request from the secondary goes to the primary again
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
+            p1=1, p2=0, p4=9, x=0,
+            mav=mav3,
+            want_result=mavutil.mavlink.MAV_RESULT_FAILED,
+        )
+
+        # the primary goes silent for good: the secondary takes over
+        # with one request, without the primary's permission
+        heartbeating.remove(mav2)
+        mav2.close()
+        self.delay_sim_time(7, reason="operator heartbeat timeout")
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
+            p1=1, p2=0, p4=9, x=0,
+            mav=mav3,
+        )
+        m = self.poll_message("CONTROL_STATUS")
+        if m.gcs_main != 9:
+            raise NotAchievedException(
+                "Expected gcs_main=9 after takeover from silent primary, got %u" % m.gcs_main)
+        # the takeover permission came from the timeout, not from the
+        # new primary, which asked for takeover not allowed
+        if m.flags & mavutil.mavlink.GCS_CONTROL_STATUS_FLAGS_TAKEOVER_ALLOWED:
+            raise NotAchievedException("Expected TAKEOVER_ALLOWED cleared after takeover")
+        self.run_cmd_int(
+            mavutil.mavlink.MAV_CMD_REQUEST_OPERATOR_CONTROL,
+            p1=0, p4=9,
+            mav=mav3,
+        )
         # reopen mav2 for the enforcement test
         mav2 = self.context_create_mavlink_connection(
             "tcp:localhost:%u" % self.adjust_ardupilot_port(5762),
@@ -22811,6 +22974,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
         # -- Enforcement tests: enable GCS_SYSID_ENFORCE and reboot --
         # close existing extra connections before rebooting
+        heartbeating.clear()
         mav2.close()
         mav3.close()
         self.set_parameter("MAV_GCS_SYSID", self.mav.source_system)
@@ -22869,29 +23033,13 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 mavutil.mavlink.MAV_AUTOPILOT_INVALID,
                 0, 0, 0)
 
-        def send_rc6_override(conn, pwm):
-            channels = [65535] * 18
-            channels[5] = pwm
-            conn.mav.rc_channels_override_send(self.mav.target_system, 1, *channels)
-
         # single-owner handover to an out-of-range GCS: the granted primary
         # need not be within MAV_GCS_SYSID; once granted it must be usable
         # (packets accepted under GCS_SYSID_ENFORCE, manual control honored,
         # heartbeats keeping ownership alive)
-        # mav3 must heartbeat continuously: once an out-of-range primary
-        # lapses past the 5s sim-time operator timeout its heartbeats are
-        # (correctly) dropped again and it cannot recover.  Individual
-        # sends between steps are not enough on a slow machine, so send
-        # from a message hook -- like the framework's own do_heartbeats()
-        # -- which runs whenever messages are being processed
-        mav3_last_hb = [0.0]
-
-        def mav3_heartbeat_hook(mav, msg):
-            now = time.time()
-            if now - mav3_last_hb[0] > 0.5:
-                mav3_last_hb[0] = now
-                mav3_heartbeat()
-        self.install_message_hook_context(mav3_heartbeat_hook)
+        # mav3 must heartbeat continuously to hold off the operator
+        # timeout once it is the primary
+        heartbeating.append(mav3)
         self.set_parameter("SIM_SPEEDUP", 1)
         # current owner (self.mav) re-requests with allow-takeover
         self.run_cmd_int(
@@ -22936,6 +23084,9 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.delay_sim_time(0.5, reason="operator heartbeat timeout")
         m = self.poll_message("CONTROL_STATUS")
         if m.gcs_main != 9:
+            raise NotAchievedException("out-of-range primary lost control despite heartbeating")
+        # a timed-out primary keeps control but takeover becomes allowed
+        if m.flags & mavutil.mavlink.GCS_CONTROL_STATUS_FLAGS_TAKEOVER_ALLOWED:
             raise NotAchievedException("out-of-range primary timed out despite heartbeating")
         if any(m.gcs_secondary):
             raise NotAchievedException("gcs_secondary populated in single-owner mode")
