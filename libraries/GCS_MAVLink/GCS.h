@@ -1248,12 +1248,18 @@ public:
     }
     void set_operator_control(uint32_t primary, bool allow_takeover);
     uint32_t get_operator_control_sysid() const { return _operator_control_primary; }
-    bool get_operator_control_allow_takeover() const { return _operator_control_allow_takeover; }
+    // true if a control request from another GCS is granted without
+    // asking the primary: either the primary allowed it, or the
+    // primary has gone silent
+    bool get_operator_control_allow_takeover() const {
+        return _operator_control_allow_takeover || _operator_control_primary_timed_out;
+    }
     bool sysid_is_primary_operator(uint32_t gcs_sysid) const {
         return _operator_control_primary != 0 && gcs_sysid == _operator_control_primary;
     }
     void note_secondary_gcs_seen(uint32_t gcs_sysid);
     void note_primary_gcs_seen();
+    void check_operator_control_timeout();
     void get_secondary_gcs(uint8_t (&out)[10]) const;
     void queue_operator_control_notification(uint32_t req_sysid,
                                              bool allow_takeover, float timeout);
@@ -1466,6 +1472,12 @@ private:
     // primary may lie outside the MAV_GCS_SYSID range in single-GCS
     // mode, so it cannot rely on _sysid_gcs_last_seen_time_ms
     uint32_t _operator_control_primary_last_seen_ms;
+    // the primary has not been heard from for
+    // GCS_OPERATOR_HEARTBEAT_TIMEOUT_MS.  It keeps control, but
+    // takeover is allowed until it is heard from again; its own
+    // allow-takeover setting is kept separately so it applies again
+    // as soon as the primary returns
+    bool _operator_control_primary_timed_out;
     OperatorControlNotification _oc_notification;
     struct SecondaryGCS {
         uint8_t gcs_sysid;

@@ -797,6 +797,7 @@ void GCS::set_operator_control(uint32_t primary, bool allow_takeover)
 {
     _operator_control_primary = primary;
     _operator_control_allow_takeover = allow_takeover;
+    _operator_control_primary_timed_out = false;
     if (primary != 0) {
         // start the operator timeout from the grant; the new owner may
         // not have sent a heartbeat yet
@@ -822,6 +823,33 @@ void GCS::queue_operator_control_notification(uint32_t req_sysid,
 void GCS::note_primary_gcs_seen()
 {
     _operator_control_primary_last_seen_ms = AP_HAL::millis();
+    if (_operator_control_primary_timed_out) {
+        // the primary is back, so its own allow-takeover setting
+        // applies again
+        _operator_control_primary_timed_out = false;
+        if (!_operator_control_allow_takeover) {
+            send_message(MSG_CONTROL_STATUS);
+        }
+    }
+}
+
+void GCS::check_operator_control_timeout()
+{
+    if (_operator_control_primary == 0 || _operator_control_primary_timed_out) {
+        return;
+    }
+    const uint32_t last_seen_ms = _operator_control_primary_last_seen_ms;
+    if (last_seen_ms == 0 ||
+        AP_HAL::millis() - last_seen_ms <= GCS_OPERATOR_HEARTBEAT_TIMEOUT_MS) {
+        return;
+    }
+    // the primary keeps control, so a link interruption recovers
+    // without any action and the vehicle never goes ownerless in
+    // flight, but another GCS can now take over with one request
+    _operator_control_primary_timed_out = true;
+    if (!_operator_control_allow_takeover) {
+        send_message(MSG_CONTROL_STATUS);
+    }
 }
 
 void GCS::note_secondary_gcs_seen(uint32_t gcs_sysid)

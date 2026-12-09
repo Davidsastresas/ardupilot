@@ -2828,13 +2828,7 @@ void GCS::update_receive(void)
         const uint32_t now_ms = AP_HAL::millis();
         if (now_ms - _operator_control_last_hb_check_ms >= 1000) {
             _operator_control_last_hb_check_ms = now_ms;
-            if (_operator_control_primary != 0) {
-                const uint32_t last_seen = _operator_control_primary_last_seen_ms;
-                if (last_seen != 0 &&
-                    now_ms - last_seen > GCS_OPERATOR_HEARTBEAT_TIMEOUT_MS) {
-                    set_operator_control(0, false);
-                }
-            }
+            check_operator_control_timeout();
         }
     }
 #endif

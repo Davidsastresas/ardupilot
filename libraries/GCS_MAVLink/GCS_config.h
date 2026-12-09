@@ -184,7 +184,9 @@
 #endif  // AP_MAVLINK_GCS_CONTROL_ENABLED
 
 #if AP_MAVLINK_GCS_CONTROL_ENABLED
-// operator heartbeat timeout: release control when all owners silent for this long
+// operator heartbeat timeout: a primary which has been silent for this
+// long keeps control but can be taken over; a secondary which has been
+// silent for this long is no longer listed
 #define GCS_OPERATOR_HEARTBEAT_TIMEOUT_MS 5000U
 #endif
 
