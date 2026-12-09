@@ -5759,6 +5759,12 @@ MAV_RESULT GCS_MAVLINK::handle_command_request_operator_control(const mavlink_co
     const bool request_control = is_equal(packet.param1, 1.0f);
     const bool allow_takeover = is_equal(packet.param2, 1.0f);
 
+    // param1 is the action: 0 releases control, 1 requests it.  Any
+    // other value must not be read as a release
+    if (!request_control && !is_zero(packet.param1)) {
+        return MAV_RESULT_DENIED;
+    }
+
     // the requester is identified by the command's sender.  param4
     // (requester sysid) is only meaningful on the notification the
     // vehicle forwards to the current owner, and param5 has been
