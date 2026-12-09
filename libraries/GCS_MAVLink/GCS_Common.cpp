@@ -5763,8 +5763,14 @@ MAV_RESULT GCS_MAVLINK::handle_command_request_operator_control(const mavlink_co
     // (requester sysid) is only meaningful on the notification the
     // vehicle forwards to the current owner, and param5 has been
     // removed from the spec, so neither is read here.
-    const uint8_t gcs_sysid = gcs().sysid_gcs();
-    const uint8_t gcs_sysid_high = gcs().sysid_gcs_high();
+    const uint32_t gcs_sysid = gcs().sysid_gcs();
+    const uint32_t gcs_sysid_high = gcs().sysid_gcs_high();
+
+    // a GCS whose system ID does not fit the 8-bit CONTROL_STATUS
+    // fields can never hold or release control
+    if (!GCS::sysid_can_be_operator(msg.sysid)) {
+        return MAV_RESULT_DENIED;
+    }
 
     // MAV_GCS_SYSID_HI above MAV_GCS_SYSID configures multiple owner
     // GCS; only a GCS within that range may use this command.  With a
@@ -5783,7 +5789,7 @@ MAV_RESULT GCS_MAVLINK::handle_command_request_operator_control(const mavlink_co
     if (!request_control) {
         // only the primary operator may release control; secondary GCS in
         // the range must not be able to strip control from the primary
-        const uint8_t primary = gcs().get_operator_control_sysid();
+        const uint32_t primary = gcs().get_operator_control_sysid();
         if (primary != 0) {
             if (msg.sysid != primary) {
                 return MAV_RESULT_DENIED;

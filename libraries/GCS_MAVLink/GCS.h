@@ -1234,25 +1234,33 @@ public:
     // configured GCS sysid range (MAV_GCS_SYSID / MAV_GCS_SYSID_HI);
     // a high value greater than the low value configures multiple
     // owner GCS
-    uint8_t sysid_gcs() const { return mav_gcs_sysid; }
-    uint8_t sysid_gcs_high() const { return mav_gcs_sysid_high; }
+    uint32_t sysid_gcs() const { return mav_gcs_sysid; }
+    uint32_t sysid_gcs_high() const { return mav_gcs_sysid_high; }
 
 #if AP_MAVLINK_GCS_CONTROL_ENABLED
-    void set_operator_control(uint8_t primary, bool allow_takeover);
-    uint8_t get_operator_control_sysid() const { return _operator_control_primary; }
+    // CONTROL_STATUS carries gcs_main and gcs_secondary as 8-bit
+    // system IDs, so a GCS with a wider system ID cannot take part in
+    // operator control: it could not be reported as the owner.  System
+    // IDs are compared at full width everywhere so that a wide ID can
+    // never alias the 8-bit ID it truncates to
+    static bool sysid_can_be_operator(uint32_t gcs_sysid) {
+        return gcs_sysid != 0 && gcs_sysid <= UINT8_MAX;
+    }
+    void set_operator_control(uint32_t primary, bool allow_takeover);
+    uint32_t get_operator_control_sysid() const { return _operator_control_primary; }
     bool get_operator_control_allow_takeover() const { return _operator_control_allow_takeover; }
-    bool sysid_is_primary_operator(uint8_t gcs_sysid) const {
+    bool sysid_is_primary_operator(uint32_t gcs_sysid) const {
         return _operator_control_primary != 0 && gcs_sysid == _operator_control_primary;
     }
-    void note_secondary_gcs_seen(uint8_t gcs_sysid);
+    void note_secondary_gcs_seen(uint32_t gcs_sysid);
     void note_primary_gcs_seen();
     void get_secondary_gcs(uint8_t (&out)[10]) const;
-    void queue_operator_control_notification(uint8_t req_sysid,
+    void queue_operator_control_notification(uint32_t req_sysid,
                                              bool allow_takeover, float timeout);
     struct OperatorControlNotification {
         // channels which still have to send the notification
         mavlink_channel_mask_t chan_pending_mask;
-        uint8_t req_sysid;
+        uint32_t req_sysid;
         bool allow_takeover;
         float timeout;
     };
@@ -1451,7 +1459,7 @@ private:
     uint32_t _sysid_gcs_last_seen_time_ms;
 
 #if AP_MAVLINK_GCS_CONTROL_ENABLED
-    uint8_t _operator_control_primary;
+    uint32_t _operator_control_primary;
     bool _operator_control_allow_takeover;
     uint32_t _operator_control_last_hb_check_ms;
     // last time traffic was seen from the primary operator; the

@@ -278,7 +278,8 @@ void GCS::init()
     convert_parameters();
     mavlink_system.sysid = sysid_this_mav();
 #if AP_MAVLINK_GCS_CONTROL_ENABLED
-    if (option_is_enabled(Option::GCS_SYSID_ENFORCE)) {
+    if (option_is_enabled(Option::GCS_SYSID_ENFORCE) &&
+        sysid_can_be_operator(mav_gcs_sysid)) {
         _operator_control_primary = mav_gcs_sysid;
     }
 #endif
@@ -792,7 +793,7 @@ void GCS::poweroff_initiated(float p1, const char *fmt, ...)
 }
 
 #if AP_MAVLINK_GCS_CONTROL_ENABLED
-void GCS::set_operator_control(uint8_t primary, bool allow_takeover)
+void GCS::set_operator_control(uint32_t primary, bool allow_takeover)
 {
     _operator_control_primary = primary;
     _operator_control_allow_takeover = allow_takeover;
@@ -808,7 +809,7 @@ void GCS::set_operator_control(uint8_t primary, bool allow_takeover)
     send_message(MSG_CONTROL_STATUS);
 }
 
-void GCS::queue_operator_control_notification(uint8_t req_sysid,
+void GCS::queue_operator_control_notification(uint32_t req_sysid,
                                                bool allow_takeover, float timeout)
 {
     _oc_notification.chan_pending_mask = GCS_MAVLINK::active_channel_mask();
@@ -823,8 +824,12 @@ void GCS::note_primary_gcs_seen()
     _operator_control_primary_last_seen_ms = AP_HAL::millis();
 }
 
-void GCS::note_secondary_gcs_seen(uint8_t gcs_sysid)
+void GCS::note_secondary_gcs_seen(uint32_t gcs_sysid)
 {
+    if (!sysid_can_be_operator(gcs_sysid)) {
+        // cannot be reported in the 8-bit gcs_secondary array
+        return;
+    }
     const uint32_t now_ms = AP_HAL::millis();
     // update existing entry if present
     for (auto &entry : _secondary_gcs) {
